@@ -147,6 +147,147 @@ def _process_chunk(chunk_indices):
 
 
 # =============================================================================
+# Descriptor parallel workers (generate_transcript_descriptors)
+# =============================================================================
+
+def _descriptor_chunk(chunk_indices):
+    """
+    First-pass worker for generate_transcript_descriptors.
+
+    For each transcript returns basic descriptor fields and a partial
+    count-distribution dict (positive-count frequencies).  Uses span_size=0,
+    matching the assembly passed via _shared_transcript_assembly.
+
+    Returns (results, partial_count_dist, missing_chroms) where
+      results        – list of (i, start_codon, stop_codon, t_len,
+                               is_3nt, n_reads, n_positions, is_canonical)
+      partial_count_dist – {count_value: frequency}
+      missing_chroms – chroms not found in genome_dict
+    """
+    ta          = _shared_transcript_assembly
+    genome_dict = _shared_genome_dict
+    bam_array   = _worker_bam_array
+    fpat        = _worker_fpat
+
+    results            = []
+    partial_count_dist = {}
+    missing_chroms     = []
+
+    for i in chunk_indices:
+        transcript = ta[i]
+
+        # --- CDS sequence (span_size=0) ---
+        try:
+            sequence     = transcript.get_sequence(genome_dict)
+            cds_sequence = sequence[transcript.cds_start: transcript.cds_end]
+        except Exception:
+            if transcript.chrom not in genome_dict:
+                if transcript.chrom not in missing_chroms:
+                    missing_chroms.append(transcript.chrom)
+                t_len        = transcript.spanning_segment.end - transcript.spanning_segment.start
+                cds_sequence = 'N' * t_len
+            elif transcript.spanning_segment.start < 0:
+                diff     = -transcript.spanning_segment.start
+                sub      = transcript.get_subchain(diff, transcript.spanning_segment.end, stranded=False)
+                sequence = sub.get_sequence(genome_dict)
+                cds_sequence = sequence[transcript.cds_start - diff: transcript.cds_end]
+            else:
+                t_len        = transcript.spanning_segment.end - transcript.spanning_segment.start
+                cds_sequence = 'N' * t_len
+
+        # --- count vector (span_size=0) ---
+        try:
+            count_vector = list(transcript.get_counts(bam_array))
+        except Exception:
+            seg = transcript.spanning_segment
+            if seg.start < 0:
+                diff = -seg.start
+                sub  = transcript.get_subchain(diff, seg.end, stranded=False)
+                count_vector = [0] * diff + list(sub.get_counts(bam_array))
+            else:
+                t_len        = seg.end - seg.start
+                count_vector = [0] * t_len
+
+        # --- fpat filter (mirrors filter_pattern with span_size=0) ---
+        if fpat is not None:
+            try:
+                seq = transcript.get_sequence(genome_dict)
+                seq = seq[transcript.cds_start: transcript.cds_end]
+                if len(seq) == len(count_vector):
+                    for j in range(len(count_vector)):
+                        if count_vector[j] > 0 and j >= len(fpat):
+                            if seq[j - len(fpat):j] == fpat:
+                                count_vector[j] = 0
+            except Exception:
+                pass
+
+        # keep full transcript vector — matches get_count_vector_safe() which returns no CDS slice
+        count_vector = list(map(int, count_vector))
+
+        # --- partial count distribution (non-zero counts only) ---
+        for c in count_vector:
+            if c > 0:
+                partial_count_dist[c] = partial_count_dist.get(c, 0) + 1
+
+        start_codon  = cds_sequence[:3]
+        stop_codon   = cds_sequence[-3:]
+        is_canonical = (start_codon == Codons.START_CODON) and (stop_codon in Codons.stop_codons)
+
+        results.append((
+            i,
+            start_codon,
+            stop_codon,
+            len(cds_sequence),
+            str(len(cds_sequence) % 3 == 0),
+            int(np.sum(count_vector)),
+            int(np.count_nonzero(count_vector)),
+            is_canonical,
+        ))
+
+    return results, partial_count_dist, missing_chroms
+
+
+def _descriptor_ds_chunk(chunk_indices):
+    """
+    Second-pass worker for generate_transcript_descriptors.
+
+    Computes NUMBER_READS_DOWNSAMPLED per transcript.  outlier_lower is
+    received via _worker_outlier_lower (set in the pool initialiser).
+
+    Returns list of (i, n_reads_downsampled).
+    """
+    ta            = _shared_transcript_assembly
+    bam_array     = _worker_bam_array
+    outlier_lower = _worker_outlier_lower
+
+    results = []
+    for i in chunk_indices:
+        transcript = ta[i]
+        try:
+            try:
+                count_vector = list(transcript.get_counts(bam_array))
+            except Exception:
+                seg = transcript.spanning_segment
+                if seg.start < 0:
+                    diff = -seg.start
+                    sub  = transcript.get_subchain(diff, seg.end, stranded=False)
+                    count_vector = [0] * diff + list(sub.get_counts(bam_array))
+                else:
+                    count_vector = [0] * (seg.end - seg.start)
+
+            if outlier_lower is not None and any(x > outlier_lower for x in count_vector):
+                count_vector = [min(x, outlier_lower) for x in count_vector]
+
+            count_vector  = list(map(int, count_vector[transcript.cds_start: transcript.cds_end]))
+            n_reads_ds    = int(np.sum(count_vector))
+        except Exception:
+            n_reads_ds = 0
+
+        results.append((i, n_reads_ds))
+    return results
+
+
+# =============================================================================
 # Codon-pause parallel worker
 # =============================================================================
 
@@ -713,7 +854,6 @@ class FivePSeqCounts:
         :return:
         """
 
-        # info
         self.logger.info("Generating transcript descriptors")
 
         transcript_assembly = self.annotation.get_transcript_assembly(span_size=0)
@@ -728,58 +868,130 @@ class FivePSeqCounts:
                                                             self.NUMBER_READS_DOWNSAMPLED,
                                                             self.NUMBER_POSITIONS])
 
-        count_distribution_dict = {}
+        if hasattr(self.config.args, 'n_workers') and self.config.args.n_workers is not None:
+            n_workers = self.config.args.n_workers
+        else:
+            n_workers = multiprocessing.cpu_count() or 1
+        n_workers = min(n_workers, transcript_count)
 
-        for transcript_ind in range(transcript_count):
-            transcript = transcript_assembly[transcript_ind]
+        if n_workers > 1:
+            global _shared_transcript_assembly, _shared_genome_dict
+            _shared_transcript_assembly = transcript_assembly
+            _shared_genome_dict = self.genome.genome_dict
 
-            cds_sequence = self.get_cds_sequence_safe(transcript, 0)
-            count_vector = self.get_count_vector_safe(transcript, 0)
+            chunk_size = (transcript_count + n_workers - 1) // n_workers
+            chunks = [
+                list(range(i, min(i + chunk_size, transcript_count)))
+                for i in range(0, transcript_count, chunk_size)
+            ]
 
-            # NOTE the count distribution does not include values 0 to avoid skewness for outlier detection
-            for c in count_vector:
-                if c > 0:
-                    if c in count_distribution_dict:
-                        count_distribution_dict[c] += 1
-                    else:
-                        count_distribution_dict[c] = 1
+            self.logger.info("Parallel descriptor pass 1: %d workers, %d transcripts"
+                             % (n_workers, transcript_count))
 
-            start_codon = cds_sequence[0:3]
-            stop_codon = cds_sequence[len(cds_sequence) - 3:len(cds_sequence)]
+            ctx = multiprocessing.get_context('fork')
 
-            if (start_codon == codons.Codons.START_CODON) & (stop_codon in codons.Codons.stop_codons):
-                self.canonical_transcript_index.append(transcript_ind)
+            # Phase 1: per-transcript descriptors + partial count distributions
+            with ctx.Pool(
+                n_workers,
+                initializer=_init_bam_worker,
+                initargs=(self.alignment.bam_file, self.alignment.three_prime,
+                          0, None, self.fpat)
+            ) as pool:
+                all_results = pool.map(_descriptor_chunk, chunks)
 
-            self.transcript_descriptors.at[transcript_ind, self.START_CODON] = start_codon
-            self.transcript_descriptors.at[transcript_ind, self.STOP_CODON] = stop_codon
-            self.transcript_descriptors.at[transcript_ind, self.TRANSCRIPT_3NT] = str(len(cds_sequence) % 3 == 0)
-            self.transcript_descriptors.at[transcript_ind, self.TRANSCRIPT_LENGTH] = len(cds_sequence)
-            self.transcript_descriptors.at[transcript_ind, self.NUMBER_READS] = int(np.sum(count_vector))
-            self.transcript_descriptors.at[transcript_ind, self.NUMBER_POSITIONS] = np.count_nonzero(count_vector)
+            count_distribution_dict = {}
+            for chunk_results, partial_dist, missing_chroms in all_results:
+                for chrom in missing_chroms:
+                    if chrom not in self.missing_chroms:
+                        self.missing_chroms.append(chrom)
+                for c, freq in partial_dist.items():
+                    count_distribution_dict[c] = count_distribution_dict.get(c, 0) + freq
+                for (i, start_codon, stop_codon, t_len, is_3nt,
+                     n_reads, n_positions, is_canonical) in chunk_results:
+                    if is_canonical:
+                        self.canonical_transcript_index.append(i)
+                    self.transcript_descriptors.at[i, self.START_CODON]        = start_codon
+                    self.transcript_descriptors.at[i, self.STOP_CODON]         = stop_codon
+                    self.transcript_descriptors.at[i, self.TRANSCRIPT_LENGTH]  = t_len
+                    self.transcript_descriptors.at[i, self.TRANSCRIPT_3NT]     = is_3nt
+                    self.transcript_descriptors.at[i, self.NUMBER_READS]       = n_reads
+                    self.transcript_descriptors.at[i, self.NUMBER_POSITIONS]   = n_positions
+                    self.start_codon_dict[start_codon] = self.start_codon_dict.get(start_codon, 0) + 1
+                    self.stop_codon_dict[stop_codon]   = self.stop_codon_dict.get(stop_codon, 0) + 1
 
-            if start_codon in self.start_codon_dict.keys():
-                self.start_codon_dict[start_codon] += 1
-            else:
-                self.start_codon_dict.update({start_codon: 1})
+            self.count_distribution_dict = collections.OrderedDict(
+                sorted(count_distribution_dict.items()))
+            self.outlier_lower = self.get_outlier_lower()
+            self.logger.info("The lower bound for outliers set as %f " % self.outlier_lower)
 
-            if stop_codon in self.stop_codon_dict.keys():
-                self.stop_codon_dict[stop_codon] += 1
-            else:
-                self.stop_codon_dict.update({stop_codon: 1})
+            # Phase 2: downsampled read counts (requires outlier_lower)
+            self.logger.info("Parallel descriptor pass 2: downsampled counts")
+            with ctx.Pool(
+                n_workers,
+                initializer=_init_bam_worker,
+                initargs=(self.alignment.bam_file, self.alignment.three_prime,
+                          0, self.outlier_lower, self.fpat)
+            ) as pool:
+                all_ds_results = pool.map(_descriptor_ds_chunk, chunks)
 
-        self.count_distribution_dict = collections.OrderedDict(sorted(count_distribution_dict.items()))
-        self.outlier_lower = self.get_outlier_lower()
+            for chunk_results in all_ds_results:
+                for (i, n_reads_ds) in chunk_results:
+                    self.transcript_descriptors.at[i, self.NUMBER_READS_DOWNSAMPLED] = n_reads_ds
 
-        self.logger.info("The lower bound for outliers set as %f " % self.outlier_lower)
+        else:
+            # Sequential fallback
+            count_distribution_dict = {}
 
-        # also store downsampled transcript counts
-        for transcript_ind in range(transcript_count):
-            transcript = transcript_assembly[transcript_ind]
+            for transcript_ind in range(transcript_count):
+                transcript = transcript_assembly[transcript_ind]
 
-            count_vector_downsampled = self.get_count_vector(transcript, span_size=0,
-                                                             region=self.FULL_LENGTH, downsample=True)
-            self.transcript_descriptors.at[transcript_ind, self.NUMBER_READS_DOWNSAMPLED] = int(
-                np.sum(count_vector_downsampled))
+                cds_sequence = self.get_cds_sequence_safe(transcript, 0)
+                count_vector = self.get_count_vector_safe(transcript, 0)
+
+                # NOTE the count distribution does not include values 0 to avoid skewness for outlier detection
+                for c in count_vector:
+                    if c > 0:
+                        if c in count_distribution_dict:
+                            count_distribution_dict[c] += 1
+                        else:
+                            count_distribution_dict[c] = 1
+
+                start_codon = cds_sequence[0:3]
+                stop_codon = cds_sequence[len(cds_sequence) - 3:len(cds_sequence)]
+
+                if (start_codon == codons.Codons.START_CODON) & (stop_codon in codons.Codons.stop_codons):
+                    self.canonical_transcript_index.append(transcript_ind)
+
+                self.transcript_descriptors.at[transcript_ind, self.START_CODON] = start_codon
+                self.transcript_descriptors.at[transcript_ind, self.STOP_CODON] = stop_codon
+                self.transcript_descriptors.at[transcript_ind, self.TRANSCRIPT_3NT] = str(len(cds_sequence) % 3 == 0)
+                self.transcript_descriptors.at[transcript_ind, self.TRANSCRIPT_LENGTH] = len(cds_sequence)
+                self.transcript_descriptors.at[transcript_ind, self.NUMBER_READS] = int(np.sum(count_vector))
+                self.transcript_descriptors.at[transcript_ind, self.NUMBER_POSITIONS] = np.count_nonzero(count_vector)
+
+                if start_codon in self.start_codon_dict.keys():
+                    self.start_codon_dict[start_codon] += 1
+                else:
+                    self.start_codon_dict.update({start_codon: 1})
+
+                if stop_codon in self.stop_codon_dict.keys():
+                    self.stop_codon_dict[stop_codon] += 1
+                else:
+                    self.stop_codon_dict.update({stop_codon: 1})
+
+            self.count_distribution_dict = collections.OrderedDict(sorted(count_distribution_dict.items()))
+            self.outlier_lower = self.get_outlier_lower()
+
+            self.logger.info("The lower bound for outliers set as %f " % self.outlier_lower)
+
+            # also store downsampled transcript counts
+            for transcript_ind in range(transcript_count):
+                transcript = transcript_assembly[transcript_ind]
+
+                count_vector_downsampled = self.get_count_vector(transcript, span_size=0,
+                                                                 region=self.FULL_LENGTH, downsample=True)
+                self.transcript_descriptors.at[transcript_ind, self.NUMBER_READS_DOWNSAMPLED] = int(
+                    np.sum(count_vector_downsampled))
 
         self.logger.info("Done generating transcript descriptors")
 
