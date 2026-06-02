@@ -212,6 +212,35 @@ Fivepseq will only perform analysis for the first genes, the number being equal 
 
 Count threshold (0:10000) for points in the triangle plot (points with lower counts will not be plotted)
 
+**Parallelization**
+
+.. code-block:: shell
+
+    --n-workers N
+
+Number of parallel worker processes used for transcript counting. By default fivepseq uses all available CPU cores. Set to ``1`` to disable parallelism (serial mode, useful for debugging or memory-constrained environments).
+
+Parallelism is implemented with ``multiprocessing.get_context('fork').Pool``. Each worker opens its own BAM handle and accumulates counts in a private array; results are merged in the main process via shared memory (``multiprocessing.shared_memory``). The following stages are parallelized:
+
+- Per-transcript count vector generation (``counts_START``, ``counts_TERM``, ``counts_FULL_LENGTH``)
+- Codon / di-codon / tri-codon pause counting
+- Amino-acid island pause counting
+- Out-of-frame codon pause counting
+
+Example — limit to 8 workers:
+
+.. code-block:: shell
+
+    fivepseq \
+        -b "bams/*.bam" \
+        -g genome.fa \
+        -a annotation.gtf \
+        -o output/ \
+        --n-workers 8
+
+.. note::
+
+   ``--n-workers`` requires Python ≥ 3.8 (``multiprocessing.shared_memory``) and a POSIX OS that supports ``fork`` (Linux, macOS). On Windows the sequential fallback is used automatically.
 
 Running fivepseq on test data
 -----------------------------

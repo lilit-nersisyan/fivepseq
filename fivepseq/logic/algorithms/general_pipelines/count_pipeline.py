@@ -1,5 +1,6 @@
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from fivepseq.util.writers import FivePSeqOut
 
@@ -32,13 +33,27 @@ class CountPipeline:
             self.run_start_stop_dicts()
             self.run_full_length_counts()
             self.run_count_stats()
-            self.run_meta_counts()
-            self.run_frame_counts()
             self.run_transcript_indices()
-            self.run_codon_counts()
+
+            # These four steps each read from count_vector_list_* (already set)
+            # and write to independent output files and distinct object attributes.
+            parallel_steps = [
+                self.run_meta_counts,
+                self.run_frame_counts,
+                self.run_codon_counts,
+                self.run_loci_counts,
+            ]
+            with ThreadPoolExecutor(max_workers=len(parallel_steps)) as executor:
+                futures = {executor.submit(fn): fn.__name__ for fn in parallel_steps}
+                for future in as_completed(futures):
+                    exc = future.exception()
+                    if exc:
+                        self.logger.error("Pipeline step %s raised: %s"
+                                          % (futures[future], exc))
+
+            # run_codon_stats depends on codon data set by run_codon_counts
             self.run_aa_island_counts()
             self.run_codon_stats()
-            self.run_loci_counts()
             self.run_queue_analysis()
             self.run_out_of_frame_codon_stats()
 
