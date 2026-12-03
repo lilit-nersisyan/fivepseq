@@ -238,10 +238,10 @@ class FivepseqArguments:
 
         advanced.add_argument("--n-workers",
                               help="Number of parallel worker processes for transcript counting "
-                                   "(default: all available CPUs)",
+                                   "(default: 1, i.e. serial)",
                               type=int,
                               required=False,
-                              default=None)
+                              default=1)
 
         #        parser.add_argument("-tf", "-transcript_filter",
         #                            help="Name of filter to apply on transcripts",

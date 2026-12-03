@@ -221,8 +221,9 @@ def _descriptor_chunk(chunk_indices):
             except Exception:
                 pass
 
-        # keep full transcript vector — matches get_count_vector_safe() which returns no CDS slice
-        count_vector = list(map(int, count_vector))
+        # keep the full transcript vector and plastid's float values, as
+        # get_count_vector_safe() does: count distribution keys and hence
+        # outlier_lower must have the same type as in the serial path
 
         # --- partial count distribution (non-zero counts only) ---
         for c in count_vector:
@@ -253,12 +254,16 @@ def _descriptor_ds_chunk(chunk_indices):
 
     Computes NUMBER_READS_DOWNSAMPLED per transcript.  outlier_lower is
     received via _worker_outlier_lower (set in the pool initialiser).
+    Mirrors get_count_vector(transcript, span_size=0, downsample=True),
+    including the outliers it records.
 
-    Returns list of (i, n_reads_downsampled).
+    Returns list of (i, n_reads_downsampled, local_outliers).
     """
     ta            = _shared_transcript_assembly
+    genome_dict   = _shared_genome_dict
     bam_array     = _worker_bam_array
     outlier_lower = _worker_outlier_lower
+    fpat          = _worker_fpat
 
     results = []
     for i in chunk_indices:
@@ -275,15 +280,42 @@ def _descriptor_ds_chunk(chunk_indices):
                 else:
                     count_vector = [0] * (seg.end - seg.start)
 
+            # --- fpat filter (same as in _descriptor_chunk) ---
+            if fpat is not None:
+                try:
+                    seq = transcript.get_sequence(genome_dict)
+                    seq = seq[transcript.cds_start: transcript.cds_end]
+                    if len(seq) == len(count_vector):
+                        for j in range(len(count_vector)):
+                            if count_vector[j] > 0 and j >= len(fpat):
+                                if seq[j - len(fpat):j] == fpat:
+                                    count_vector[j] = 0
+                except Exception:
+                    pass
+
+            local_outliers = []
             if outlier_lower is not None and any(x > outlier_lower for x in count_vector):
-                count_vector = [min(x, outlier_lower) for x in count_vector]
+                cv_ds = list(count_vector)
+                for j in range(len(cv_ds)):
+                    if cv_ds[j] > outlier_lower:
+                        local_outliers.append([
+                            FivePSeqOut.get_transcript_attr(transcript, "ID"),
+                            FivePSeqOut.get_transcript_attr(transcript, "Name"),
+                            j,
+                            len(cv_ds) - j,
+                            count_vector[j],
+                            outlier_lower,
+                        ])
+                        cv_ds[j] = outlier_lower
+                count_vector = cv_ds
 
             count_vector  = list(map(int, count_vector[transcript.cds_start: transcript.cds_end]))
             n_reads_ds    = int(np.sum(count_vector))
         except Exception:
             n_reads_ds = 0
+            local_outliers = []
 
-        results.append((i, n_reads_ds))
+        results.append((i, n_reads_ds, local_outliers))
     return results
 
 
@@ -840,6 +872,28 @@ class FivePSeqCounts:
 
         return self.stop_codon_dict
 
+    def _resolve_n_workers(self, transcript_count):
+        """
+        Returns the number of worker processes to use for a parallel stage.
+
+        Defaults to 1 (serial) unless --n-workers is given. The value is clamped to
+        the number of transcripts, and falls back to 1 when the 'fork' start method
+        is not available (e.g. on Windows), since the workers rely on fork-inherited
+        module globals.
+
+        :param transcript_count: int: number of transcripts to be processed
+        :return: int: number of workers; a value <= 1 means the serial path is used
+        """
+        n_workers = getattr(self.config.args, 'n_workers', None)
+        if n_workers is None:
+            n_workers = 1
+        n_workers = min(n_workers, transcript_count)
+        if n_workers > 1 and 'fork' not in multiprocessing.get_all_start_methods():
+            self.logger.warning("The 'fork' start method is not available on this platform; "
+                                "running serially instead of with %d workers." % n_workers)
+            n_workers = 1
+        return n_workers
+
     def generate_transcript_descriptors(self):
         """
         Generates and stores the basic statistics on transcript sequences and counts.
@@ -868,11 +922,7 @@ class FivePSeqCounts:
                                                             self.NUMBER_READS_DOWNSAMPLED,
                                                             self.NUMBER_POSITIONS])
 
-        if hasattr(self.config.args, 'n_workers') and self.config.args.n_workers is not None:
-            n_workers = self.config.args.n_workers
-        else:
-            n_workers = multiprocessing.cpu_count() or 1
-        n_workers = min(n_workers, transcript_count)
+        n_workers = self._resolve_n_workers(transcript_count)
 
         if n_workers > 1:
             global _shared_transcript_assembly, _shared_genome_dict
@@ -935,8 +985,11 @@ class FivePSeqCounts:
                 all_ds_results = pool.map(_descriptor_ds_chunk, chunks)
 
             for chunk_results in all_ds_results:
-                for (i, n_reads_ds) in chunk_results:
+                for (i, n_reads_ds, local_outliers) in chunk_results:
                     self.transcript_descriptors.at[i, self.NUMBER_READS_DOWNSAMPLED] = n_reads_ds
+                    for op in local_outliers:
+                        if op not in self.outliers:
+                            self.outliers.append(op)
 
         else:
             # Sequential fallback
@@ -1086,12 +1139,7 @@ class FivePSeqCounts:
 
         ta = self.annotation.get_transcript_assembly()
 
-        # Determine worker count: CLI --n-workers overrides cpu_count
-        if hasattr(self.config.args, 'n_workers') and self.config.args.n_workers is not None:
-            n_workers = self.config.args.n_workers
-        else:
-            n_workers = multiprocessing.cpu_count() or 1
-        n_workers = min(n_workers, transcript_count)
+        n_workers = self._resolve_n_workers(transcript_count)
 
         if n_workers > 1:
             # Set heavy shared objects as module globals BEFORE forking.
@@ -1656,11 +1704,7 @@ class FivePSeqCounts:
         transcript_count    = len(transcript_assembly)
 
         # --- Parallel path: chunked workers + shared-memory accumulators ----
-        if hasattr(self.config.args, 'n_workers') and self.config.args.n_workers is not None:
-            n_workers = self.config.args.n_workers
-        else:
-            n_workers = multiprocessing.cpu_count() or 1
-        n_workers = min(n_workers, transcript_count)
+        n_workers = self._resolve_n_workers(transcript_count)
 
         if n_workers > 1:
             from multiprocessing.shared_memory import SharedMemory as _SHM
@@ -1961,14 +2005,9 @@ class FivePSeqCounts:
         mask_dist = self.get_mask_dist()
 
         # --- Parallel path ---
-        if hasattr(self.config.args, 'n_workers') and self.config.args.n_workers is not None:
-            n_workers = self.config.args.n_workers
-        else:
-            n_workers = multiprocessing.cpu_count() or 1
-
         transcript_assembly = self.annotation.get_transcript_assembly(span_size=0)
         transcript_count    = len(transcript_assembly)
-        n_workers = min(n_workers, transcript_count)
+        n_workers = self._resolve_n_workers(transcript_count)
 
         if n_workers > 1:
             from multiprocessing.shared_memory import SharedMemory as _SHM
@@ -2128,14 +2167,9 @@ class FivePSeqCounts:
             self.logger.info("Transcript boundaries will be masked by %d nucleotides" % mask_dist)
 
         # --- Parallel path ---
-        if hasattr(self.config.args, 'n_workers') and self.config.args.n_workers is not None:
-            n_workers = self.config.args.n_workers
-        else:
-            n_workers = multiprocessing.cpu_count() or 1
-
         transcript_assembly = self.annotation.get_transcript_assembly(span_size=0)
         transcript_count    = len(transcript_assembly)
-        n_workers = min(n_workers, transcript_count)
+        n_workers = self._resolve_n_workers(transcript_count)
 
         if n_workers > 1:
             from multiprocessing.shared_memory import SharedMemory as _SHM

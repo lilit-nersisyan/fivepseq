@@ -218,7 +218,7 @@ Count threshold (0:10000) for points in the triangle plot (points with lower cou
 
     --n-workers N
 
-Number of parallel worker processes used for transcript counting. By default fivepseq uses all available CPU cores. Set to ``1`` to disable parallelism (serial mode, useful for debugging or memory-constrained environments).
+Number of parallel worker processes used for transcript counting. The default is ``1`` (serial mode), so results and resource usage are unchanged unless parallelism is requested explicitly. Values larger than the number of transcripts are clamped to the number of transcripts.
 
 Parallelism is implemented with ``multiprocessing.get_context('fork').Pool``. Each worker opens its own BAM handle and accumulates counts in a private array; results are merged in the main process via shared memory (``multiprocessing.shared_memory``). The following stages are parallelized:
 
@@ -227,7 +227,7 @@ Parallelism is implemented with ``multiprocessing.get_context('fork').Pool``. Ea
 - Amino-acid island pause counting
 - Out-of-frame codon pause counting
 
-Example — limit to 8 workers:
+Example — run with 8 workers:
 
 .. code-block:: shell
 
@@ -240,7 +240,7 @@ Example — limit to 8 workers:
 
 .. note::
 
-   ``--n-workers`` requires Python ≥ 3.8 (``multiprocessing.shared_memory``) and a POSIX OS that supports ``fork`` (Linux, macOS). On Windows the sequential fallback is used automatically.
+   ``--n-workers`` requires Python ≥ 3.8 (``multiprocessing.shared_memory``) and a POSIX OS that supports ``fork`` (Linux, macOS). Where the ``fork`` start method is not available (e.g. Windows), fivepseq logs a warning and runs serially.
 
 Running fivepseq on test data
 -----------------------------
