@@ -31,6 +31,7 @@ class Alignment:
         """
         self.bam_file = bam_file
         self.alignment_file = alignment_file
+        self.three_prime = three_prime
         if(not three_prime):
             self.bam_array = BAMGenomeArray(alignment_file, mapping=FivePrimeMapFactory())
         else:

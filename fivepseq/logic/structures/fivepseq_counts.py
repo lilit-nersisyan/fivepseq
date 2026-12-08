@@ -1,11 +1,14 @@
 import collections
 import logging
+import multiprocessing
 import os
 from math import floor
 
 import numpy as np
 import pandas as pd
 import plastid
+import pysam
+from plastid import BAMGenomeArray, FivePrimeMapFactory, ThreePrimeMapFactory
 from preconditions import preconditions
 from scipy import stats
 
@@ -13,6 +16,730 @@ from fivepseq import config
 from fivepseq.logic.structures import codons
 from fivepseq.logic.structures.codons import Codons
 from fivepseq.util.writers import FivePSeqOut
+
+# ---------------------------------------------------------------------------
+# Module-level globals for fork-based multiprocessing workers.
+#
+# Heavy objects (transcript_assembly, genome_dict) are set in the main
+# process BEFORE Pool creation.  Because we use get_context('fork'), worker
+# processes inherit them via copy-on-write — no serialisation cost.
+#
+# Scalar / lightweight params (span_size, outlier_lower, fpat, bam handle)
+# are passed through the pool initialiser so they are set reliably in each
+# worker regardless of fork timing.
+# ---------------------------------------------------------------------------
+_shared_transcript_assembly = None   # set before Pool(); inherited COW
+_shared_genome_dict = None           # set before Pool(); inherited COW
+_worker_bam_array = None             # opened fresh per worker by initialiser
+_worker_span_size = None
+_worker_outlier_lower = None
+_worker_fpat = None
+
+# --- codon-pause worker globals -----------------------------------------------
+# Index-mapping dicts (string → int row) are set in the main process before
+# Pool creation and inherited via fork copy-on-write.
+# _codon_worker_shm_specs carries shared-memory names/shapes; it is small
+# (just strings and tuples) so passing it through the pool initialiser is fine.
+# ------------------------------------------------------------------------------
+_codon_worker_shm_specs = None
+_codon_key_to_idx       = None
+_dicodon_key_to_idx     = None
+_dipeptide_key_to_idx   = None
+_tricodon_key_to_idx    = None
+_tripeptide_key_to_idx  = None
+_aa_key_to_idx          = None
+
+
+def _init_bam_worker(bam_path, three_prime, span_size, outlier_lower, fpat):
+    """
+    Pool initialiser: runs once per worker process after fork.
+    Opens a fresh pysam/BAMGenomeArray handle (file descriptors cannot be
+    shared across fork) and stores all scalar params in worker-local globals.
+    """
+    global _worker_bam_array, _worker_span_size, _worker_outlier_lower, _worker_fpat
+    af = pysam.AlignmentFile(bam_path, "rb")
+    mapping = ThreePrimeMapFactory() if three_prime else FivePrimeMapFactory()
+    _worker_bam_array = BAMGenomeArray(af, mapping=mapping)
+    _worker_span_size = span_size
+    _worker_outlier_lower = outlier_lower
+    _worker_fpat = fpat
+
+
+def _filter_pattern(transcript, count_vector, genome_dict, fpat, span_size):
+    """
+    Worker-side equivalent of FivePSeqCounts.filter_pattern(): zeroes counts
+    at positions directly preceded by the sequence fpat. Modifies count_vector
+    in place and returns it. No-op when fpat is None, or when the sequence and
+    count vector lengths differ (the serial method skips those transcripts too).
+    """
+    if fpat is None:
+        return count_vector
+    try:
+        seq = transcript.get_sequence(genome_dict)
+        seq = seq[transcript.cds_start: transcript.cds_end + 2 * span_size]
+        if len(seq) == len(count_vector):
+            for j in range(len(count_vector)):
+                if count_vector[j] > 0 and j >= len(fpat):
+                    if seq[j - len(fpat):j] == fpat:
+                        count_vector[j] = 0
+    except Exception:
+        pass
+    return count_vector
+
+
+def _process_chunk(chunk_indices):
+    """
+    Top-level worker function: count reads for a chunk of transcript indices.
+    Mirrors get_count_vector_safe + get_count_vector logic.
+    Returns list of (index, full_cv, start_cv, term_cv, local_outliers).
+    """
+    ta          = _shared_transcript_assembly   # fork-inherited
+    genome_dict = _shared_genome_dict           # fork-inherited
+    bam_array   = _worker_bam_array             # opened by initialiser
+    span_size     = _worker_span_size
+    outlier_lower = _worker_outlier_lower
+    fpat          = _worker_fpat
+
+    results = []
+    for i in chunk_indices:
+        transcript = ta[i]
+        try:
+            # --- BAM fetch (mirrors get_count_vector_safe) ---
+            try:
+                count_vector = list(transcript.get_counts(bam_array))
+            except Exception:
+                seg = transcript.spanning_segment
+                if seg.start < 0:
+                    diff = -seg.start
+                    sub = transcript.get_subchain(diff, seg.end, stranded=False)
+                    count_vector = [0] * diff + list(sub.get_counts(bam_array))
+                else:
+                    t_len = seg.end - seg.start
+                    chrom_len = len(genome_dict[transcript.chrom].seq)
+                    diff = seg.end - chrom_len
+                    if diff > span_size:
+                        count_vector = [0] * t_len
+                    else:
+                        sub = transcript.get_subchain(diff, seg.end, stranded=False)
+                        count_vector = list(sub.get_counts(bam_array)) + [0] * diff
+
+            count_vector = _filter_pattern(transcript, count_vector, genome_dict, fpat, span_size)
+
+            # --- downsample outliers (mirrors get_count_vector) ---
+            local_outliers = []
+            if outlier_lower is not None and any(x > outlier_lower for x in count_vector):
+                cv_ds = list(count_vector)
+                for j in range(len(cv_ds)):
+                    if cv_ds[j] > outlier_lower:
+                        outlier_params = [
+                            FivePSeqOut.get_transcript_attr(transcript, "ID"),
+                            FivePSeqOut.get_transcript_attr(transcript, "Name"),
+                            j - span_size,
+                            len(cv_ds) - j - span_size,
+                            count_vector[j],
+                            outlier_lower,
+                        ]
+                        local_outliers.append(outlier_params)
+                        cv_ds[j] = outlier_lower
+                count_vector = cv_ds
+
+            # --- CDS region extraction ---
+            count_vector = count_vector[transcript.cds_start: transcript.cds_end + 2 * span_size]
+            count_vector = list(map(int, count_vector))
+
+            full_cv  = count_vector
+            start_cv = count_vector[:2 * span_size]
+            term_cv  = count_vector[-(2 * span_size):]
+            results.append((i, full_cv, start_cv, term_cv, local_outliers))
+        except Exception as e:
+            results.append((i, None, None, None, []))
+
+    return results
+
+
+# =============================================================================
+# Descriptor parallel workers (generate_transcript_descriptors)
+# =============================================================================
+
+def _descriptor_chunk(chunk_indices):
+    """
+    First-pass worker for generate_transcript_descriptors.
+
+    For each transcript returns basic descriptor fields and a partial
+    count-distribution dict (positive-count frequencies).  Uses span_size=0,
+    matching the assembly passed via _shared_transcript_assembly.
+
+    Returns (results, partial_count_dist, missing_chroms) where
+      results        – list of (i, start_codon, stop_codon, t_len,
+                               is_3nt, n_reads, n_positions, is_canonical)
+      partial_count_dist – {count_value: frequency}
+      missing_chroms – chroms not found in genome_dict
+    """
+    ta          = _shared_transcript_assembly
+    genome_dict = _shared_genome_dict
+    bam_array   = _worker_bam_array
+    fpat        = _worker_fpat
+
+    results            = []
+    partial_count_dist = {}
+    missing_chroms     = []
+
+    for i in chunk_indices:
+        transcript = ta[i]
+
+        # --- CDS sequence (span_size=0) ---
+        try:
+            sequence     = transcript.get_sequence(genome_dict)
+            cds_sequence = sequence[transcript.cds_start: transcript.cds_end]
+        except Exception:
+            if transcript.chrom not in genome_dict:
+                if transcript.chrom not in missing_chroms:
+                    missing_chroms.append(transcript.chrom)
+                t_len        = transcript.spanning_segment.end - transcript.spanning_segment.start
+                cds_sequence = 'N' * t_len
+            elif transcript.spanning_segment.start < 0:
+                diff     = -transcript.spanning_segment.start
+                sub      = transcript.get_subchain(diff, transcript.spanning_segment.end, stranded=False)
+                sequence = sub.get_sequence(genome_dict)
+                cds_sequence = sequence[transcript.cds_start - diff: transcript.cds_end]
+            else:
+                t_len        = transcript.spanning_segment.end - transcript.spanning_segment.start
+                cds_sequence = 'N' * t_len
+
+        # --- count vector (span_size=0) ---
+        try:
+            count_vector = list(transcript.get_counts(bam_array))
+        except Exception:
+            seg = transcript.spanning_segment
+            if seg.start < 0:
+                diff = -seg.start
+                sub  = transcript.get_subchain(diff, seg.end, stranded=False)
+                count_vector = [0] * diff + list(sub.get_counts(bam_array))
+            else:
+                t_len        = seg.end - seg.start
+                count_vector = [0] * t_len
+
+        count_vector = _filter_pattern(transcript, count_vector, genome_dict, fpat, 0)
+
+        # keep the full transcript vector and plastid's float values, as
+        # get_count_vector_safe() does: count distribution keys and hence
+        # outlier_lower must have the same type as in the serial path
+
+        # --- partial count distribution (non-zero counts only) ---
+        for c in count_vector:
+            if c > 0:
+                partial_count_dist[c] = partial_count_dist.get(c, 0) + 1
+
+        start_codon  = cds_sequence[:3]
+        stop_codon   = cds_sequence[-3:]
+        is_canonical = (start_codon == Codons.START_CODON) and (stop_codon in Codons.stop_codons)
+
+        results.append((
+            i,
+            start_codon,
+            stop_codon,
+            len(cds_sequence),
+            str(len(cds_sequence) % 3 == 0),
+            int(np.sum(count_vector)),
+            int(np.count_nonzero(count_vector)),
+            is_canonical,
+        ))
+
+    return results, partial_count_dist, missing_chroms
+
+
+def _descriptor_ds_chunk(chunk_indices):
+    """
+    Second-pass worker for generate_transcript_descriptors.
+
+    Computes NUMBER_READS_DOWNSAMPLED per transcript.  outlier_lower is
+    received via _worker_outlier_lower (set in the pool initialiser).
+    Mirrors get_count_vector(transcript, span_size=0, downsample=True),
+    including the outliers it records.
+
+    Returns list of (i, n_reads_downsampled, local_outliers).
+    """
+    ta            = _shared_transcript_assembly
+    genome_dict   = _shared_genome_dict
+    bam_array     = _worker_bam_array
+    outlier_lower = _worker_outlier_lower
+    fpat          = _worker_fpat
+
+    results = []
+    for i in chunk_indices:
+        transcript = ta[i]
+        try:
+            try:
+                count_vector = list(transcript.get_counts(bam_array))
+            except Exception:
+                seg = transcript.spanning_segment
+                if seg.start < 0:
+                    diff = -seg.start
+                    sub  = transcript.get_subchain(diff, seg.end, stranded=False)
+                    count_vector = [0] * diff + list(sub.get_counts(bam_array))
+                else:
+                    count_vector = [0] * (seg.end - seg.start)
+
+            count_vector = _filter_pattern(transcript, count_vector, genome_dict, fpat, 0)
+
+            local_outliers = []
+            if outlier_lower is not None and any(x > outlier_lower for x in count_vector):
+                cv_ds = list(count_vector)
+                for j in range(len(cv_ds)):
+                    if cv_ds[j] > outlier_lower:
+                        local_outliers.append([
+                            FivePSeqOut.get_transcript_attr(transcript, "ID"),
+                            FivePSeqOut.get_transcript_attr(transcript, "Name"),
+                            j,
+                            len(cv_ds) - j,
+                            count_vector[j],
+                            outlier_lower,
+                        ])
+                        cv_ds[j] = outlier_lower
+                count_vector = cv_ds
+
+            count_vector  = list(map(int, count_vector[transcript.cds_start: transcript.cds_end]))
+            n_reads_ds    = int(np.sum(count_vector))
+        except Exception:
+            n_reads_ds = 0
+            local_outliers = []
+
+        results.append((i, n_reads_ds, local_outliers))
+    return results
+
+
+# =============================================================================
+# Codon-pause parallel worker
+# =============================================================================
+
+def _init_codon_worker(bam_path, three_prime, outlier_lower, fpat, shm_specs):
+    """
+    Pool initialiser for codon-pause workers.
+    span_size is always 0 for codon analysis; shm_specs carries the names and
+    shapes of pre-allocated shared-memory blocks.
+    """
+    global _worker_bam_array, _worker_span_size, _worker_outlier_lower, _worker_fpat
+    global _codon_worker_shm_specs
+    af = pysam.AlignmentFile(bam_path, "rb")
+    mapping = ThreePrimeMapFactory() if three_prime else FivePrimeMapFactory()
+    _worker_bam_array    = BAMGenomeArray(af, mapping=mapping)
+    _worker_span_size    = 0
+    _worker_outlier_lower = outlier_lower
+    _worker_fpat         = fpat
+    _codon_worker_shm_specs = shm_specs
+
+
+def _compute_codon_chunk(args):
+    """
+    Worker for compute_codon_pauses.
+
+    Each task receives a unique task_id that addresses its slice in shared
+    memory:  shm_array[task_id] = local_accumulator.
+    Workers accumulate into local numpy int32 arrays (no contention),
+    then write once to shared memory at the end of the chunk.
+    The main process reduces by summing across the task axis (axis=0).
+    """
+    from multiprocessing.shared_memory import SharedMemory
+
+    task_id, chunk_indices, dist_from, dist_to, mask_dist = args
+
+    ta          = _shared_transcript_assembly
+    genome_dict = _shared_genome_dict
+    bam_array   = _worker_bam_array
+    outlier_lower = _worker_outlier_lower
+    shm_specs   = _codon_worker_shm_specs
+
+    c2i  = _codon_key_to_idx
+    di2i = _dicodon_key_to_idx
+    dp2i = _dipeptide_key_to_idx
+    tr2i = _tricodon_key_to_idx
+    tp2i = _tripeptide_key_to_idx
+    aa2i = _aa_key_to_idx
+
+    n_cols = dist_to - dist_from
+
+    # Local int32 accumulators — zero cost to create, no shared-memory contention
+    lc  = np.zeros((len(c2i),  n_cols), dtype=np.int32)
+    ldi = np.zeros((len(di2i), n_cols), dtype=np.int32)
+    ldp = np.zeros((len(dp2i), n_cols), dtype=np.int32)
+    ltr = np.zeros((len(tr2i), n_cols), dtype=np.int32)
+    ltp = np.zeros((len(tp2i), n_cols), dtype=np.int32)
+    lcg = np.zeros(len(c2i),            dtype=np.int32)
+    lag = np.zeros(len(aa2i),           dtype=np.int32)
+
+    for idx in chunk_indices:
+        transcript = ta[idx]
+        try:
+            # --- BAM fetch (span_size=0) ---
+            try:
+                count_vector = list(transcript.get_counts(bam_array))
+            except Exception:
+                seg = transcript.spanning_segment
+                if seg.start < 0:
+                    diff = -seg.start
+                    sub  = transcript.get_subchain(diff, seg.end, stranded=False)
+                    count_vector = [0]*diff + list(sub.get_counts(bam_array))
+                else:
+                    t_len = seg.end - seg.start
+                    if transcript.chrom not in genome_dict:
+                        count_vector = [0] * t_len
+                    else:
+                        diff = seg.end - len(genome_dict[transcript.chrom].seq)
+                        if diff > 0:
+                            sub = transcript.get_subchain(diff, seg.end, stranded=False)
+                            count_vector = list(sub.get_counts(bam_array)) + [0]*diff
+                        else:
+                            count_vector = [0] * t_len
+
+            # Downsample
+            count_vector = _filter_pattern(transcript, count_vector, genome_dict, _worker_fpat, 0)
+
+            if outlier_lower is not None and any(v > outlier_lower for v in count_vector):
+                count_vector = [min(int(v), int(outlier_lower)) for v in count_vector]
+
+            # CDS slice (span_size=0 → no flanking)
+            count_vector = list(map(int, count_vector[transcript.cds_start: transcript.cds_end]))
+            if sum(count_vector) == 0:
+                continue
+
+            # --- CDS sequence ---
+            try:
+                cds_sequence = transcript.get_sequence(genome_dict)[transcript.cds_start: transcript.cds_end]
+            except Exception:
+                if transcript.chrom not in genome_dict:
+                    continue
+                seg = transcript.spanning_segment
+                if seg.start < 0:
+                    diff = -seg.start
+                    sub  = transcript.get_subchain(diff, seg.end, stranded=False)
+                    cds_sequence = sub.get_sequence(genome_dict)[transcript.cds_start: transcript.cds_end]
+                else:
+                    continue
+
+            if len(cds_sequence) != len(count_vector):
+                continue
+
+            # --- Masking ---
+            if mask_dist >= 3:
+                for k in range(min(mask_dist, len(count_vector))):
+                    count_vector[k] = 0
+                cds_sequence = (cds_sequence[:len(cds_sequence) - mask_dist]
+                                + 'N' * (mask_dist - 3)
+                                + cds_sequence[len(cds_sequence) - 3:])
+
+            # --- Padding ---
+            pad_l        = -dist_from
+            count_padded = [0]*pad_l + count_vector + [0]*dist_to
+            seq_padded   = 'N'*pad_l + cds_sequence + 'N'*dist_to
+
+            # --- Genome codon/AA usage ---
+            for k in range(0, len(cds_sequence), 3):
+                codon = cds_sequence[k:k+3].upper()
+                if codon in c2i:
+                    lcg[c2i[codon]] += 1
+                    aa = Codons.CODON_TABLE.get(codon)
+                    if aa and aa in aa2i:
+                        lag[aa2i[aa]] += 1
+
+            # --- Non-empty 3-nt bins ---
+            cv_arr   = np.array(count_padded, dtype=np.int32)
+            trip_pos = np.arange(0, len(cv_arr), 3)
+            hits     = np.array([cv_arr[s:s+3].sum() > 0 for s in trip_pos])
+            non_empty = trip_pos[hits]
+
+            # --- Accumulate codon pause counts ---
+            for pos in non_empty:
+                j_range = (list(np.arange(pos, pos - dist_to, -3))[::-1]
+                           + list(np.arange(pos + 3, pos + 3 - dist_from, 3)))
+                for j in j_range:
+                    if j < 0:
+                        continue
+                    if j + 3 > len(seq_padded):
+                        break
+
+                    codonA = seq_padded[j:j+3].upper()
+                    if codonA not in c2i:
+                        continue
+                    ca_i = c2i[codonA]
+
+                    codonP = seq_padded[j-3:j].upper() if j >= 3 else 'NNN'
+                    codonE = seq_padded[j-6:j-3].upper() if j >= 6 else 'NNN'
+                    cp_ok  = codonP in c2i
+                    ce_ok  = codonE in c2i
+
+                    di_i  = di2i.get(codonP + codonA, -1) if cp_ok else -1
+                    tri_i = tr2i.get(codonE + codonP + codonA, -1) if (cp_ok and ce_ok) else -1
+
+                    if cp_ok:
+                        try:
+                            dp_i = dp2i.get(Codons.get_peptide_from_codon_list([codonP, codonA]), -1)
+                        except Exception:
+                            dp_i = -1
+                    else:
+                        dp_i = -1
+
+                    if cp_ok and ce_ok:
+                        try:
+                            tp_i = tp2i.get(Codons.get_peptide_from_codon_list([codonE, codonP, codonA]), -1)
+                        except Exception:
+                            tp_i = -1
+                    else:
+                        tp_i = -1
+
+                    for p in range(3):
+                        d   = pos - j + p
+                        col = d - dist_from          # 0-based column index
+                        if not (0 <= col < n_cols):
+                            continue
+                        val = int(cv_arr[pos + p])
+                        if val == 0:
+                            continue
+                        lc[ca_i, col]  += val
+                        if di_i  >= 0: ldi[di_i,  col] += val
+                        if dp_i  >= 0: ldp[dp_i,  col] += val
+                        if tri_i >= 0: ltr[tri_i, col] += val
+                        if tp_i  >= 0: ltp[tp_i,  col] += val
+
+        except Exception:
+            continue
+
+    # Write local arrays into shared memory (one write per array, no contention)
+    for name, local_arr in [('codon', lc), ('dicodon', ldi), ('dipeptide', ldp),
+                             ('tricodon', ltr), ('tripeptide', ltp),
+                             ('cg', lcg), ('ag', lag)]:
+        shm_name, shape = shm_specs[name]
+        shm = SharedMemory(name=shm_name, create=False)
+        np.ndarray(shape, dtype=np.int32, buffer=shm.buf)[task_id] = local_arr
+        shm.close()
+
+
+def _compute_aa_island_chunk(args):
+    """
+    Worker for compute_aa_islands.
+    Iterates a chunk of transcripts and accumulates island-isolated AA pause
+    counts into a shared-memory slice of shape (n_aa, n_cols).
+    """
+    from multiprocessing.shared_memory import SharedMemory
+
+    task_id, chunk_indices, dist_from, dist_to, mask_dist = args
+
+    ta            = _shared_transcript_assembly
+    genome_dict   = _shared_genome_dict
+    bam_array     = _worker_bam_array
+    outlier_lower = _worker_outlier_lower
+    shm_specs     = _codon_worker_shm_specs
+    aa2i          = _aa_key_to_idx       # AA name → row index
+
+    n_cols    = dist_to - dist_from
+    local_arr = np.zeros((len(aa2i), n_cols), dtype=np.int32)
+
+    for idx in chunk_indices:
+        transcript = ta[idx]
+        try:
+            # --- BAM fetch (span_size=0) ---
+            try:
+                count_vector = list(transcript.get_counts(bam_array))
+            except Exception:
+                seg = transcript.spanning_segment
+                if seg.start < 0:
+                    diff = -seg.start
+                    sub  = transcript.get_subchain(diff, seg.end, stranded=False)
+                    count_vector = [0]*diff + list(sub.get_counts(bam_array))
+                else:
+                    t_len = seg.end - seg.start
+                    if transcript.chrom not in genome_dict:
+                        count_vector = [0] * t_len
+                    else:
+                        diff = seg.end - len(genome_dict[transcript.chrom].seq)
+                        if diff > 0:
+                            sub = transcript.get_subchain(diff, seg.end, stranded=False)
+                            count_vector = list(sub.get_counts(bam_array)) + [0]*diff
+                        else:
+                            count_vector = [0] * t_len
+
+            count_vector = _filter_pattern(transcript, count_vector, genome_dict, _worker_fpat, 0)
+
+            if outlier_lower is not None and any(v > outlier_lower for v in count_vector):
+                count_vector = [min(int(v), int(outlier_lower)) for v in count_vector]
+
+            count_vector = list(map(int, count_vector[transcript.cds_start: transcript.cds_end]))
+            if sum(count_vector) == 0:
+                continue
+
+            # --- CDS sequence ---
+            try:
+                cds_sequence = transcript.get_sequence(genome_dict)[transcript.cds_start: transcript.cds_end]
+            except Exception:
+                if transcript.chrom not in genome_dict:
+                    continue
+                seg = transcript.spanning_segment
+                if seg.start < 0:
+                    diff = -seg.start
+                    sub  = transcript.get_subchain(diff, seg.end, stranded=False)
+                    cds_sequence = sub.get_sequence(genome_dict)[transcript.cds_start: transcript.cds_end]
+                else:
+                    continue
+
+            if len(cds_sequence) != len(count_vector):
+                continue
+
+            # --- Masking ---
+            if mask_dist >= 3:
+                for k in range(min(mask_dist, len(count_vector))):
+                    count_vector[k] = 0
+                cds_sequence = (cds_sequence[:len(cds_sequence) - mask_dist]
+                                + 'N' * (mask_dist - 3)
+                                + cds_sequence[len(cds_sequence) - 3:])
+
+            # --- Padding ---
+            pad_l        = -dist_from
+            count_padded = [0]*pad_l + count_vector + [0]*dist_to
+            seq_padded   = 'N'*pad_l + cds_sequence + 'N'*dist_to
+
+            # --- Island detection and accumulation per AA ---
+            for aa, aa_row in aa2i.items():
+                aa_codons = Codons.AMINO_ACID_TABLE[aa]
+                codon_ind = [ci for ci in range(0, len(seq_padded), 3)
+                             if seq_padded[ci:ci+3] in aa_codons]
+                for ii in range(len(codon_ind)):
+                    ci          = codon_ind[ii]
+                    check_left  = (ii == 0 or
+                                   codon_ind[ii - 1] - ci <= dist_from)
+                    check_right = (ii == len(codon_ind) - 1 or
+                                   ci - codon_ind[ii + 1] <= dist_from)
+                    if check_left and check_right:
+                        for d_idx, d in enumerate(range(dist_from, dist_to)):
+                            pos = ci + d
+                            if 0 <= pos < len(count_padded):
+                                local_arr[aa_row, d_idx] += count_padded[pos]
+
+        except Exception:
+            continue
+
+    shm_name, shape = shm_specs['aa_island']
+    shm = SharedMemory(name=shm_name, create=False)
+    np.ndarray(shape, dtype=np.int32, buffer=shm.buf)[task_id] = local_arr
+    shm.close()
+
+
+def _compute_oof_codon_chunk(args):
+    """
+    Worker for get_out_of_frame_codon_pauses.
+    Iterates codons at a frame offset of fstart (1 = +1 frame, 2 = −1 frame)
+    and accumulates pause counts per codon into a shared-memory slice of
+    shape (n_codons, n_cols).
+    """
+    from multiprocessing.shared_memory import SharedMemory
+
+    task_id, chunk_indices, dist_from, dist_to, mask_dist, fstart = args
+
+    ta            = _shared_transcript_assembly
+    genome_dict   = _shared_genome_dict
+    bam_array     = _worker_bam_array
+    outlier_lower = _worker_outlier_lower
+    shm_specs     = _codon_worker_shm_specs
+    c2i           = _codon_key_to_idx
+
+    n_cols    = dist_to - dist_from
+    local_arr = np.zeros((len(c2i), n_cols), dtype=np.int32)
+
+    for idx in chunk_indices:
+        transcript = ta[idx]
+        try:
+            # --- BAM fetch (span_size=0) ---
+            try:
+                count_vector = list(transcript.get_counts(bam_array))
+            except Exception:
+                seg = transcript.spanning_segment
+                if seg.start < 0:
+                    diff = -seg.start
+                    sub  = transcript.get_subchain(diff, seg.end, stranded=False)
+                    count_vector = [0]*diff + list(sub.get_counts(bam_array))
+                else:
+                    t_len = seg.end - seg.start
+                    if transcript.chrom not in genome_dict:
+                        count_vector = [0] * t_len
+                    else:
+                        diff = seg.end - len(genome_dict[transcript.chrom].seq)
+                        if diff > 0:
+                            sub = transcript.get_subchain(diff, seg.end, stranded=False)
+                            count_vector = list(sub.get_counts(bam_array)) + [0]*diff
+                        else:
+                            count_vector = [0] * t_len
+
+            count_vector = _filter_pattern(transcript, count_vector, genome_dict, _worker_fpat, 0)
+
+            if outlier_lower is not None and any(v > outlier_lower for v in count_vector):
+                count_vector = [min(int(v), int(outlier_lower)) for v in count_vector]
+
+            count_vector = list(map(int, count_vector[transcript.cds_start: transcript.cds_end]))
+            if sum(count_vector) == 0:
+                continue
+
+            # --- CDS sequence ---
+            try:
+                cds_sequence = transcript.get_sequence(genome_dict)[transcript.cds_start: transcript.cds_end]
+            except Exception:
+                if transcript.chrom not in genome_dict:
+                    continue
+                seg = transcript.spanning_segment
+                if seg.start < 0:
+                    diff = -seg.start
+                    sub  = transcript.get_subchain(diff, seg.end, stranded=False)
+                    cds_sequence = sub.get_sequence(genome_dict)[transcript.cds_start: transcript.cds_end]
+                else:
+                    continue
+
+            if len(cds_sequence) != len(count_vector):
+                continue
+
+            # --- Masking ---
+            if mask_dist >= 3:
+                for k in range(min(mask_dist, len(count_vector))):
+                    count_vector[k] = 0
+                cds_sequence = (cds_sequence[:len(cds_sequence) - mask_dist]
+                                + 'N' * (mask_dist - 3)
+                                + cds_sequence[len(cds_sequence) - 3:])
+
+            # --- Padding ---
+            pad_l        = -dist_from
+            count_padded = [0]*pad_l + count_vector + [0]*dist_to
+            seq_padded   = 'N'*pad_l + cds_sequence + 'N'*dist_to
+            cv_arr       = np.array(count_padded, dtype=np.int32)
+
+            # --- Out-of-frame triplet bins ---
+            trip_pos  = np.arange(fstart, len(cv_arr), 3)
+            hits      = np.array([cv_arr[s:s+3].sum() > 0 for s in trip_pos])
+            non_empty = trip_pos[hits]
+
+            for pos in non_empty:
+                j_range = (list(np.arange(pos, pos - dist_to, -3))[::-1]
+                           + list(np.arange(pos + 3, pos + 3 - dist_from, 3)))
+                for j in j_range:
+                    if j < 0:
+                        continue
+                    if j + 3 > len(seq_padded):
+                        break
+                    codonA = seq_padded[j:j+3].upper()
+                    if codonA not in c2i:
+                        continue
+                    ca_i = c2i[codonA]
+                    for p in range(3):
+                        d   = pos - j + p
+                        col = d - dist_from
+                        if not (0 <= col < n_cols):
+                            continue
+                        val = int(cv_arr[pos + p])
+                        if val:
+                            local_arr[ca_i, col] += val
+
+        except Exception:
+            continue
+
+    shm_name, shape = shm_specs['oof_codon']
+    shm = SharedMemory(name=shm_name, create=False)
+    np.ndarray(shape, dtype=np.int32, buffer=shm.buf)[task_id] = local_arr
+    shm.close()
 
 
 class FivePSeqCounts:
@@ -140,6 +867,28 @@ class FivePSeqCounts:
 
         return self.stop_codon_dict
 
+    def _resolve_n_workers(self, transcript_count):
+        """
+        Returns the number of worker processes to use for a parallel stage.
+
+        Defaults to 1 (serial) unless --n-workers is given. The value is clamped to
+        the number of transcripts, and falls back to 1 when the 'fork' start method
+        is not available (e.g. on Windows), since the workers rely on fork-inherited
+        module globals.
+
+        :param transcript_count: int: number of transcripts to be processed
+        :return: int: number of workers; a value <= 1 means the serial path is used
+        """
+        n_workers = getattr(self.config.args, 'n_workers', None)
+        if n_workers is None:
+            n_workers = 1
+        n_workers = min(n_workers, transcript_count)
+        if n_workers > 1 and 'fork' not in multiprocessing.get_all_start_methods():
+            self.logger.warning("The 'fork' start method is not available on this platform; "
+                                "running serially instead of with %d workers." % n_workers)
+            n_workers = 1
+        return n_workers
+
     def generate_transcript_descriptors(self):
         """
         Generates and stores the basic statistics on transcript sequences and counts.
@@ -154,7 +903,6 @@ class FivePSeqCounts:
         :return:
         """
 
-        # info
         self.logger.info("Generating transcript descriptors")
 
         transcript_assembly = self.annotation.get_transcript_assembly(span_size=0)
@@ -169,58 +917,129 @@ class FivePSeqCounts:
                                                             self.NUMBER_READS_DOWNSAMPLED,
                                                             self.NUMBER_POSITIONS])
 
-        count_distribution_dict = {}
+        n_workers = self._resolve_n_workers(transcript_count)
 
-        for transcript_ind in range(transcript_count):
-            transcript = transcript_assembly[transcript_ind]
+        if n_workers > 1:
+            global _shared_transcript_assembly, _shared_genome_dict
+            _shared_transcript_assembly = transcript_assembly
+            _shared_genome_dict = self.genome.genome_dict
 
-            cds_sequence = self.get_cds_sequence_safe(transcript, 0)
-            count_vector = self.get_count_vector_safe(transcript, 0)
+            chunk_size = (transcript_count + n_workers - 1) // n_workers
+            chunks = [
+                list(range(i, min(i + chunk_size, transcript_count)))
+                for i in range(0, transcript_count, chunk_size)
+            ]
 
-            # NOTE the count distribution does not include values 0 to avoid skewness for outlier detection
-            for c in count_vector:
-                if c > 0:
-                    if c in count_distribution_dict:
-                        count_distribution_dict[c] += 1
-                    else:
-                        count_distribution_dict[c] = 1
+            self.logger.info("Parallel descriptor pass 1: %d workers, %d transcripts"
+                             % (n_workers, transcript_count))
 
-            start_codon = cds_sequence[0:3]
-            stop_codon = cds_sequence[len(cds_sequence) - 3:len(cds_sequence)]
+            ctx = multiprocessing.get_context('fork')
 
-            if (start_codon == codons.Codons.START_CODON) & (stop_codon in codons.Codons.stop_codons):
-                self.canonical_transcript_index.append(transcript_ind)
+            # Phase 1: per-transcript descriptors + partial count distributions
+            with ctx.Pool(
+                n_workers,
+                initializer=_init_bam_worker,
+                initargs=(self.alignment.bam_file, self.alignment.three_prime,
+                          0, None, self.fpat)
+            ) as pool:
+                all_results = pool.map(_descriptor_chunk, chunks)
 
-            self.transcript_descriptors.at[transcript_ind, self.START_CODON] = start_codon
-            self.transcript_descriptors.at[transcript_ind, self.STOP_CODON] = stop_codon
-            self.transcript_descriptors.at[transcript_ind, self.TRANSCRIPT_3NT] = str(len(cds_sequence) % 3 == 0)
-            self.transcript_descriptors.at[transcript_ind, self.TRANSCRIPT_LENGTH] = len(cds_sequence)
-            self.transcript_descriptors.at[transcript_ind, self.NUMBER_READS] = int(np.sum(count_vector))
-            self.transcript_descriptors.at[transcript_ind, self.NUMBER_POSITIONS] = np.count_nonzero(count_vector)
+            count_distribution_dict = {}
+            for chunk_results, partial_dist, missing_chroms in all_results:
+                for chrom in missing_chroms:
+                    if chrom not in self.missing_chroms:
+                        self.missing_chroms.append(chrom)
+                for c, freq in partial_dist.items():
+                    count_distribution_dict[c] = count_distribution_dict.get(c, 0) + freq
+                for (i, start_codon, stop_codon, t_len, is_3nt,
+                     n_reads, n_positions, is_canonical) in chunk_results:
+                    if is_canonical:
+                        self.canonical_transcript_index.append(i)
+                    self.transcript_descriptors.at[i, self.START_CODON]        = start_codon
+                    self.transcript_descriptors.at[i, self.STOP_CODON]         = stop_codon
+                    self.transcript_descriptors.at[i, self.TRANSCRIPT_LENGTH]  = t_len
+                    self.transcript_descriptors.at[i, self.TRANSCRIPT_3NT]     = is_3nt
+                    self.transcript_descriptors.at[i, self.NUMBER_READS]       = n_reads
+                    self.transcript_descriptors.at[i, self.NUMBER_POSITIONS]   = n_positions
+                    self.start_codon_dict[start_codon] = self.start_codon_dict.get(start_codon, 0) + 1
+                    self.stop_codon_dict[stop_codon]   = self.stop_codon_dict.get(stop_codon, 0) + 1
 
-            if start_codon in self.start_codon_dict.keys():
-                self.start_codon_dict[start_codon] += 1
-            else:
-                self.start_codon_dict.update({start_codon: 1})
+            self.count_distribution_dict = collections.OrderedDict(
+                sorted(count_distribution_dict.items()))
+            self.outlier_lower = self.get_outlier_lower()
+            self.logger.info("The lower bound for outliers set as %f " % self.outlier_lower)
 
-            if stop_codon in self.stop_codon_dict.keys():
-                self.stop_codon_dict[stop_codon] += 1
-            else:
-                self.stop_codon_dict.update({stop_codon: 1})
+            # Phase 2: downsampled read counts (requires outlier_lower)
+            self.logger.info("Parallel descriptor pass 2: downsampled counts")
+            with ctx.Pool(
+                n_workers,
+                initializer=_init_bam_worker,
+                initargs=(self.alignment.bam_file, self.alignment.three_prime,
+                          0, self.outlier_lower, self.fpat)
+            ) as pool:
+                all_ds_results = pool.map(_descriptor_ds_chunk, chunks)
 
-        self.count_distribution_dict = collections.OrderedDict(sorted(count_distribution_dict.items()))
-        self.outlier_lower = self.get_outlier_lower()
+            for chunk_results in all_ds_results:
+                for (i, n_reads_ds, local_outliers) in chunk_results:
+                    self.transcript_descriptors.at[i, self.NUMBER_READS_DOWNSAMPLED] = n_reads_ds
+                    for op in local_outliers:
+                        if op not in self.outliers:
+                            self.outliers.append(op)
 
-        self.logger.info("The lower bound for outliers set as %f " % self.outlier_lower)
+        else:
+            # Sequential fallback
+            count_distribution_dict = {}
 
-        # also store downsampled transcript counts
-        for transcript_ind in range(transcript_count):
-            transcript = transcript_assembly[transcript_ind]
+            for transcript_ind in range(transcript_count):
+                transcript = transcript_assembly[transcript_ind]
 
-            count_vector_downsampled = self.get_count_vector(transcript, span_size=0,
-                                                             region=self.FULL_LENGTH, downsample=True)
-            self.transcript_descriptors.at[transcript_ind, self.NUMBER_READS_DOWNSAMPLED] = int(
-                np.sum(count_vector_downsampled))
+                cds_sequence = self.get_cds_sequence_safe(transcript, 0)
+                count_vector = self.get_count_vector_safe(transcript, 0)
+
+                # NOTE the count distribution does not include values 0 to avoid skewness for outlier detection
+                for c in count_vector:
+                    if c > 0:
+                        if c in count_distribution_dict:
+                            count_distribution_dict[c] += 1
+                        else:
+                            count_distribution_dict[c] = 1
+
+                start_codon = cds_sequence[0:3]
+                stop_codon = cds_sequence[len(cds_sequence) - 3:len(cds_sequence)]
+
+                if (start_codon == codons.Codons.START_CODON) & (stop_codon in codons.Codons.stop_codons):
+                    self.canonical_transcript_index.append(transcript_ind)
+
+                self.transcript_descriptors.at[transcript_ind, self.START_CODON] = start_codon
+                self.transcript_descriptors.at[transcript_ind, self.STOP_CODON] = stop_codon
+                self.transcript_descriptors.at[transcript_ind, self.TRANSCRIPT_3NT] = str(len(cds_sequence) % 3 == 0)
+                self.transcript_descriptors.at[transcript_ind, self.TRANSCRIPT_LENGTH] = len(cds_sequence)
+                self.transcript_descriptors.at[transcript_ind, self.NUMBER_READS] = int(np.sum(count_vector))
+                self.transcript_descriptors.at[transcript_ind, self.NUMBER_POSITIONS] = np.count_nonzero(count_vector)
+
+                if start_codon in self.start_codon_dict.keys():
+                    self.start_codon_dict[start_codon] += 1
+                else:
+                    self.start_codon_dict.update({start_codon: 1})
+
+                if stop_codon in self.stop_codon_dict.keys():
+                    self.stop_codon_dict[stop_codon] += 1
+                else:
+                    self.stop_codon_dict.update({stop_codon: 1})
+
+            self.count_distribution_dict = collections.OrderedDict(sorted(count_distribution_dict.items()))
+            self.outlier_lower = self.get_outlier_lower()
+
+            self.logger.info("The lower bound for outliers set as %f " % self.outlier_lower)
+
+            # also store downsampled transcript counts
+            for transcript_ind in range(transcript_count):
+                transcript = transcript_assembly[transcript_ind]
+
+                count_vector_downsampled = self.get_count_vector(transcript, span_size=0,
+                                                                 region=self.FULL_LENGTH, downsample=True)
+                self.transcript_descriptors.at[transcript_ind, self.NUMBER_READS_DOWNSAMPLED] = int(
+                    np.sum(count_vector_downsampled))
 
         self.logger.info("Done generating transcript descriptors")
 
@@ -313,35 +1132,79 @@ class FivePSeqCounts:
         self.count_vector_list_term = [None] * transcript_count
         self.count_vector_list_start = [None] * transcript_count
 
-        # setup the the counter
-        counter = 1
         ta = self.annotation.get_transcript_assembly()
-        for i in range(transcript_count):
-            transcript = ta[i]
 
-            # update to console
-            if counter % 10000 == 0:
-                self.logger.info("\r>>Transcript count: %d (%d%s)\t" % (
-                    counter, floor(100 * (counter - 1) / self.annotation.transcript_count),
-                    '%'), )
+        n_workers = self._resolve_n_workers(transcript_count)
 
-            # retrieve actual counts for current transcript
-            try:
-                count_vector = self.get_count_vector(transcript, self.annotation.span_size, self.FULL_LENGTH)
-                self.count_vector_list_full_length[counter - 1] = count_vector
-                self.count_vector_list_start[counter - 1] = count_vector[:2 * self.annotation.span_size]
-                self.count_vector_list_term[counter - 1] = count_vector[-(2 * self.annotation.span_size):]
+        if n_workers > 1:
+            # Set heavy shared objects as module globals BEFORE forking.
+            # get_context('fork') guarantees workers inherit them via COW —
+            # no pickling, regardless of the process-wide default start method.
+            global _shared_transcript_assembly, _shared_genome_dict
+            _shared_transcript_assembly = ta
+            _shared_genome_dict = self.genome.genome_dict
 
-            except Exception as e:
-                error_message = "Problem retrieving counts for transcript %s. Reason: %s" \
-                                % (transcript.get_name(), e.message)
-                self.logger.error(error_message)
-                raise Exception(error_message)
+            chunk_size = (transcript_count + n_workers - 1) // n_workers
+            chunks = [
+                list(range(i, min(i + chunk_size, transcript_count)))
+                for i in range(0, transcript_count, chunk_size)
+            ]
 
-            counter += 1
+            self.logger.info("Parallel counting: %d workers, %d transcripts, chunk size %d"
+                             % (n_workers, transcript_count, chunk_size))
+
+            ctx = multiprocessing.get_context('fork')
+            with ctx.Pool(
+                n_workers,
+                initializer=_init_bam_worker,
+                initargs=(
+                    self.alignment.bam_file,
+                    self.alignment.three_prime,
+                    self.annotation.span_size,
+                    self.outlier_lower,
+                    self.fpat,
+                )
+            ) as pool:
+                all_chunk_results = pool.map(_process_chunk, chunks)
+
+            errors = []
+            for chunk_results in all_chunk_results:
+                for (i, full_cv, start_cv, term_cv, local_outliers) in chunk_results:
+                    if full_cv is not None:
+                        self.count_vector_list_full_length[i] = full_cv
+                        self.count_vector_list_start[i] = start_cv
+                        self.count_vector_list_term[i] = term_cv
+                        for op in local_outliers:
+                            if op not in self.outliers:
+                                self.outliers.append(op)
+                    else:
+                        errors.append(i)
+                        self.count_vector_list_full_length[i] = []
+                        self.count_vector_list_start[i] = []
+                        self.count_vector_list_term[i] = []
+
+            if errors:
+                self.logger.error("Failed to retrieve count vectors for %d transcripts (indices: %s)"
+                                  % (len(errors), errors[:10]))
+        else:
+            # Sequential fallback for single-core or single-transcript cases
+            for i in range(transcript_count):
+                transcript = ta[i]
+                if (i + 1) % 10000 == 0:
+                    self.logger.info("\r>>Transcript count: %d (%d%s)\t" % (
+                        i + 1, floor(100 * i / transcript_count), '%'))
+                try:
+                    count_vector = self.get_count_vector(transcript, self.annotation.span_size, self.FULL_LENGTH)
+                    self.count_vector_list_full_length[i] = count_vector
+                    self.count_vector_list_start[i] = count_vector[:2 * self.annotation.span_size]
+                    self.count_vector_list_term[i] = count_vector[-(2 * self.annotation.span_size):]
+                except Exception as e:
+                    error_message = "Problem retrieving counts for transcript %s. Reason: %s" \
+                                    % (transcript.get_name(), str(e))
+                    self.logger.error(error_message)
+                    raise Exception(error_message)
+
         self.check_for_codons = False
-
-        # report successful retrieval
         self.logger.info("Finished retrieving count vectors")
 
     @preconditions(lambda region: isinstance(region, str))
@@ -832,6 +1695,141 @@ class FivePSeqCounts:
 
         mask_dist = self.get_mask_dist()
 
+        transcript_assembly = self.annotation.get_transcript_assembly(span_size=0)
+        transcript_count    = len(transcript_assembly)
+
+        # --- Parallel path: chunked workers + shared-memory accumulators ----
+        n_workers = self._resolve_n_workers(transcript_count)
+
+        if n_workers > 1:
+            from multiprocessing.shared_memory import SharedMemory as _SHM
+
+            # Build index mappings as fork-inherited module globals
+            global _codon_key_to_idx, _dicodon_key_to_idx, _dipeptide_key_to_idx
+            global _tricodon_key_to_idx, _tripeptide_key_to_idx, _aa_key_to_idx
+
+            codon_keys     = list(Codons.CODON_TABLE.keys())
+            dicodon_keys   = list(Codons.get_dicodon_table().keys())
+            dipeptide_keys = Codons.get_dipeptide_list()
+            tricodon_keys  = list(Codons.get_tricodon_table().keys())
+            tripeptide_keys = Codons.get_tripeptide_list()
+            aa_keys        = list(Codons.AMINO_ACID_TABLE.keys())
+
+            _codon_key_to_idx     = {k: i for i, k in enumerate(codon_keys)}
+            _dicodon_key_to_idx   = {k: i for i, k in enumerate(dicodon_keys)}
+            _dipeptide_key_to_idx = {k: i for i, k in enumerate(dipeptide_keys)}
+            _tricodon_key_to_idx  = {k: i for i, k in enumerate(tricodon_keys)}
+            _tripeptide_key_to_idx = {k: i for i, k in enumerate(tripeptide_keys)}
+            _aa_key_to_idx        = {k: i for i, k in enumerate(aa_keys)}
+
+            n_cols = dist_to - dist_from
+
+            # Allocate shared memory: shape (n_workers, n_rows[, n_cols])
+            shm_specs, shm_objects = {}, {}
+
+            def _alloc(name, n_rows, dims=2):
+                shape  = (n_workers, n_rows, n_cols) if dims == 2 else (n_workers, n_rows)
+                nbytes = int(np.prod(shape)) * 4          # int32
+                shm    = _SHM(create=True, size=nbytes)
+                np.ndarray(shape, dtype=np.int32, buffer=shm.buf)[:] = 0
+                shm_specs[name]   = (shm.name, shape)
+                shm_objects[name] = shm
+
+            _alloc('codon',      len(codon_keys))
+            _alloc('dicodon',    len(dicodon_keys))
+            _alloc('dipeptide',  len(dipeptide_keys))
+            _alloc('tricodon',   len(tricodon_keys))
+            _alloc('tripeptide', len(tripeptide_keys))
+            _alloc('cg',         len(codon_keys),  dims=1)
+            _alloc('ag',         len(aa_keys),     dims=1)
+
+            # Heavy shared state set before fork (COW, no pickle)
+            global _shared_transcript_assembly, _shared_genome_dict
+            _shared_transcript_assembly = transcript_assembly
+            _shared_genome_dict         = self.genome.genome_dict
+
+            chunk_size = (transcript_count + n_workers - 1) // n_workers
+            chunks     = [list(range(i, min(i + chunk_size, transcript_count)))
+                          for i in range(0, transcript_count, chunk_size)]
+            task_args  = [(tid, chunk, dist_from, dist_to, mask_dist)
+                          for tid, chunk in enumerate(chunks)]
+
+            self.logger.info("Parallel codon counting: %d workers, chunk size %d"
+                             % (n_workers, chunk_size))
+
+            ctx = multiprocessing.get_context('fork')
+            try:
+                with ctx.Pool(
+                    n_workers,
+                    initializer=_init_codon_worker,
+                    initargs=(self.alignment.bam_file, self.alignment.three_prime,
+                              self.outlier_lower, self.fpat, shm_specs)
+                ) as pool:
+                    pool.map(_compute_codon_chunk, task_args)
+            finally:
+                # Reduce: sum across the task axis (axis=0), then free shm
+                def _sum2d(name):
+                    _, shape = shm_specs[name]
+                    return np.ndarray(shape, dtype=np.int32,
+                                      buffer=shm_objects[name].buf).sum(axis=0).copy()
+
+                def _sum1d(name):
+                    _, shape = shm_specs[name]
+                    return np.ndarray(shape, dtype=np.int32,
+                                      buffer=shm_objects[name].buf).sum(axis=0).copy()
+
+                codon_np    = _sum2d('codon')
+                dicodon_np  = _sum2d('dicodon')
+                dipep_np    = _sum2d('dipeptide')
+                tricodon_np = _sum2d('tricodon')
+                tripep_np   = _sum2d('tripeptide')
+                cg_np       = _sum1d('cg')
+                ag_np       = _sum1d('ag')
+
+                for shm in shm_objects.values():
+                    try:
+                        shm.close()
+                        shm.unlink()
+                    except Exception:
+                        pass
+
+            # Rebuild DataFrames from numpy arrays
+            codon_count_df     = pd.DataFrame(codon_np,    index=codon_keys,
+                                              columns=range(dist_from,     dist_to))
+            dicodon_count_df   = pd.DataFrame(dicodon_np,  index=dicodon_keys,
+                                              columns=range(dist_from + 3, dist_to + 3))
+            dipeptide_count_df = pd.DataFrame(dipep_np,    index=dipeptide_keys,
+                                              columns=range(dist_from + 3, dist_to + 3))
+            tricodon_count_df  = pd.DataFrame(tricodon_np, index=tricodon_keys,
+                                              columns=range(dist_from + 6, dist_to + 6))
+            tripeptide_count_df = pd.DataFrame(tripep_np,  index=tripeptide_keys,
+                                               columns=range(dist_from + 6, dist_to + 6))
+
+            total_cg = int(cg_np.sum())
+            self.codon_genome_usage_df = pd.DataFrame(
+                {'abs': cg_np, 'fraction': cg_np / total_cg if total_cg > 0 else 0.0},
+                index=codon_keys)
+            total_ag = int(ag_np.sum())
+            self.amino_acid_genome_usage_df = pd.DataFrame(
+                {'abs': ag_np, 'fraction': ag_np / total_ag if total_ag > 0 else 0.0},
+                index=aa_keys)
+
+            # Post-processing identical to sequential path below
+            self.amino_acid_count_df  = self.codon_to_amino_acid_count_df(codon_count_df)
+            self.tripeptide_count_df  = self.filter_codon_counts(tripeptide_count_df, self.get_tripeptide_pos())
+            self.dipeptide_count_df   = self.filter_codon_counts(dipeptide_count_df,  self.get_dipeptide_pos())
+            new_index = [Codons.CODON_TABLE.get(c) + '_' + c for c in codon_keys]
+            codon_count_df.index = new_index
+            self.codon_count_df = codon_count_df
+            self.logger.info("Mapping tricodons to amino acid names")
+            tricodon_count_df.index = Codons.get_tricodon_full_index()
+            self.tricodon_count_df = self.filter_codon_counts(tricodon_count_df, self.get_tripeptide_pos())
+            self.logger.info("Mapping dicodons to amino acid names")
+            dicodon_count_df.index = Codons.get_dicodon_full_index()
+            self.dicodon_count_df  = self.filter_codon_counts(dicodon_count_df,  self.get_dipeptide_pos())
+            return
+
+        # --- Sequential fallback (original code unchanged below) ---
         codon_count_df = pd.DataFrame(data=0, index=Codons.CODON_TABLE.keys(),
                                       columns=range(dist_from, dist_to))
 
@@ -854,9 +1852,6 @@ class FivePSeqCounts:
 
         counter = 1
 
-        transcript_assembly = self.annotation.get_transcript_assembly(
-            span_size=0)  # don't take more than the gene body (different from previous versions)
-        transcript_count = len(transcript_assembly)
         for t in range(transcript_count):
             transcript = transcript_assembly[t]
             if np.floor(transcript_count / 1000) > 0 and counter % 1000 == 0:
@@ -995,8 +1990,8 @@ class FivePSeqCounts:
 
         :return:
         """
-        # expand dist_to
-        dist_to = -1*dist_from
+        # expand dist_to (symmetric window)
+        dist_to = -1 * dist_from
 
         self.logger.info(
             "Counting amino acid specific pauses at amino acid islands within %d to %d nt distance from the first nucleotide of each codon" %
@@ -1004,6 +1999,58 @@ class FivePSeqCounts:
 
         mask_dist = self.get_mask_dist()
 
+        # --- Parallel path ---
+        transcript_assembly = self.annotation.get_transcript_assembly(span_size=0)
+        transcript_count    = len(transcript_assembly)
+        n_workers = self._resolve_n_workers(transcript_count)
+
+        if n_workers > 1:
+            from multiprocessing.shared_memory import SharedMemory as _SHM
+
+            global _aa_key_to_idx, _shared_transcript_assembly, _shared_genome_dict
+            aa_keys        = list(Codons.AMINO_ACID_TABLE.keys())
+            _aa_key_to_idx = {k: i for i, k in enumerate(aa_keys)}
+            _shared_transcript_assembly = transcript_assembly
+            _shared_genome_dict         = self.genome.genome_dict
+
+            n_cols = dist_to - dist_from
+            shape  = (n_workers, len(aa_keys), n_cols)
+            nbytes = int(np.prod(shape)) * 4
+            shm    = _SHM(create=True, size=nbytes)
+            np.ndarray(shape, dtype=np.int32, buffer=shm.buf)[:] = 0
+            shm_specs = {'aa_island': (shm.name, shape)}
+
+            chunk_size = (transcript_count + n_workers - 1) // n_workers
+            chunks     = [list(range(i, min(i + chunk_size, transcript_count)))
+                          for i in range(0, transcript_count, chunk_size)]
+            task_args  = [(tid, chunk, dist_from, dist_to, mask_dist)
+                          for tid, chunk in enumerate(chunks)]
+
+            self.logger.info("Parallel AA island counting: %d workers, chunk size %d"
+                             % (n_workers, chunk_size))
+
+            ctx = multiprocessing.get_context('fork')
+            try:
+                with ctx.Pool(
+                    n_workers,
+                    initializer=_init_codon_worker,
+                    initargs=(self.alignment.bam_file, self.alignment.three_prime,
+                              self.outlier_lower, self.fpat, shm_specs)
+                ) as pool:
+                    pool.map(_compute_aa_island_chunk, task_args)
+            finally:
+                result = np.ndarray(shape, dtype=np.int32, buffer=shm.buf).sum(axis=0).copy()
+                try:
+                    shm.close()
+                    shm.unlink()
+                except Exception:
+                    pass
+
+            self.amino_acid_island_count_df = pd.DataFrame(
+                result, index=aa_keys, columns=range(dist_from, dist_to))
+            return
+
+        # --- Sequential fallback ---
         aa_island_count_df = pd.DataFrame(data=0, index=Codons.AMINO_ACID_TABLE.keys(),
                                           columns=range(dist_from, dist_to))
 
@@ -1114,6 +2161,60 @@ class FivePSeqCounts:
                 mask_dist = self.MASK_DIST
             self.logger.info("Transcript boundaries will be masked by %d nucleotides" % mask_dist)
 
+        # --- Parallel path ---
+        transcript_assembly = self.annotation.get_transcript_assembly(span_size=0)
+        transcript_count    = len(transcript_assembly)
+        n_workers = self._resolve_n_workers(transcript_count)
+
+        if n_workers > 1:
+            from multiprocessing.shared_memory import SharedMemory as _SHM
+
+            global _codon_key_to_idx, _shared_transcript_assembly, _shared_genome_dict
+            codon_keys        = list(Codons.CODON_TABLE.keys())
+            _codon_key_to_idx = {k: i for i, k in enumerate(codon_keys)}
+            _shared_transcript_assembly = transcript_assembly
+            _shared_genome_dict         = self.genome.genome_dict
+
+            n_cols = dist_to - dist_from
+            shape  = (n_workers, len(codon_keys), n_cols)
+            nbytes = int(np.prod(shape)) * 4
+            shm    = _SHM(create=True, size=nbytes)
+            np.ndarray(shape, dtype=np.int32, buffer=shm.buf)[:] = 0
+            shm_specs = {'oof_codon': (shm.name, shape)}
+
+            chunk_size = (transcript_count + n_workers - 1) // n_workers
+            chunks     = [list(range(i, min(i + chunk_size, transcript_count)))
+                          for i in range(0, transcript_count, chunk_size)]
+            task_args  = [(tid, chunk, dist_from, dist_to, mask_dist, fstart)
+                          for tid, chunk in enumerate(chunks)]
+
+            self.logger.info("Parallel out-of-frame codon counting (fstart=%d): %d workers, chunk size %d"
+                             % (fstart, n_workers, chunk_size))
+
+            ctx = multiprocessing.get_context('fork')
+            try:
+                with ctx.Pool(
+                    n_workers,
+                    initializer=_init_codon_worker,
+                    initargs=(self.alignment.bam_file, self.alignment.three_prime,
+                              self.outlier_lower, self.fpat, shm_specs)
+                ) as pool:
+                    pool.map(_compute_oof_codon_chunk, task_args)
+            finally:
+                result = np.ndarray(shape, dtype=np.int32, buffer=shm.buf).sum(axis=0).copy()
+                try:
+                    shm.close()
+                    shm.unlink()
+                except Exception:
+                    pass
+
+            codon_count_df = pd.DataFrame(result, index=codon_keys,
+                                          columns=range(dist_from, dist_to))
+            new_index = [Codons.CODON_TABLE.get(c) + '_' + c for c in codon_keys]
+            codon_count_df.index = new_index
+            return codon_count_df
+
+        # --- Sequential fallback ---
         codon_count_df = pd.DataFrame(data=0, index=Codons.CODON_TABLE.keys(),
                                       columns=range(dist_from, dist_to))
 
