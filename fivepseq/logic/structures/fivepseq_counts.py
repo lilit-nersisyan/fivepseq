@@ -65,6 +65,28 @@ def _init_bam_worker(bam_path, three_prime, span_size, outlier_lower, fpat):
     _worker_fpat = fpat
 
 
+def _filter_pattern(transcript, count_vector, genome_dict, fpat, span_size):
+    """
+    Worker-side equivalent of FivePSeqCounts.filter_pattern(): zeroes counts
+    at positions directly preceded by the sequence fpat. Modifies count_vector
+    in place and returns it. No-op when fpat is None, or when the sequence and
+    count vector lengths differ (the serial method skips those transcripts too).
+    """
+    if fpat is None:
+        return count_vector
+    try:
+        seq = transcript.get_sequence(genome_dict)
+        seq = seq[transcript.cds_start: transcript.cds_end + 2 * span_size]
+        if len(seq) == len(count_vector):
+            for j in range(len(count_vector)):
+                if count_vector[j] > 0 and j >= len(fpat):
+                    if seq[j - len(fpat):j] == fpat:
+                        count_vector[j] = 0
+    except Exception:
+        pass
+    return count_vector
+
+
 def _process_chunk(chunk_indices):
     """
     Top-level worker function: count reads for a chunk of transcript indices.
@@ -101,18 +123,7 @@ def _process_chunk(chunk_indices):
                         sub = transcript.get_subchain(diff, seg.end, stranded=False)
                         count_vector = list(sub.get_counts(bam_array)) + [0] * diff
 
-            # --- fpat filter (mirrors filter_pattern; no-op when fpat is None) ---
-            if fpat is not None:
-                try:
-                    seq = transcript.get_sequence(genome_dict)
-                    seq = seq[transcript.cds_start: transcript.cds_end + 2 * span_size]
-                    if len(seq) == len(count_vector):
-                        for j in range(len(count_vector)):
-                            if count_vector[j] > 0 and j >= len(fpat):
-                                if seq[j - len(fpat):j] == fpat:
-                                    count_vector[j] = 0
-                except Exception:
-                    pass
+            count_vector = _filter_pattern(transcript, count_vector, genome_dict, fpat, span_size)
 
             # --- downsample outliers (mirrors get_count_vector) ---
             local_outliers = []
@@ -208,18 +219,7 @@ def _descriptor_chunk(chunk_indices):
                 t_len        = seg.end - seg.start
                 count_vector = [0] * t_len
 
-        # --- fpat filter (mirrors filter_pattern with span_size=0) ---
-        if fpat is not None:
-            try:
-                seq = transcript.get_sequence(genome_dict)
-                seq = seq[transcript.cds_start: transcript.cds_end]
-                if len(seq) == len(count_vector):
-                    for j in range(len(count_vector)):
-                        if count_vector[j] > 0 and j >= len(fpat):
-                            if seq[j - len(fpat):j] == fpat:
-                                count_vector[j] = 0
-            except Exception:
-                pass
+        count_vector = _filter_pattern(transcript, count_vector, genome_dict, fpat, 0)
 
         # keep the full transcript vector and plastid's float values, as
         # get_count_vector_safe() does: count distribution keys and hence
@@ -280,18 +280,7 @@ def _descriptor_ds_chunk(chunk_indices):
                 else:
                     count_vector = [0] * (seg.end - seg.start)
 
-            # --- fpat filter (same as in _descriptor_chunk) ---
-            if fpat is not None:
-                try:
-                    seq = transcript.get_sequence(genome_dict)
-                    seq = seq[transcript.cds_start: transcript.cds_end]
-                    if len(seq) == len(count_vector):
-                        for j in range(len(count_vector)):
-                            if count_vector[j] > 0 and j >= len(fpat):
-                                if seq[j - len(fpat):j] == fpat:
-                                    count_vector[j] = 0
-                except Exception:
-                    pass
+            count_vector = _filter_pattern(transcript, count_vector, genome_dict, fpat, 0)
 
             local_outliers = []
             if outlier_lower is not None and any(x > outlier_lower for x in count_vector):
@@ -403,6 +392,8 @@ def _compute_codon_chunk(args):
                             count_vector = [0] * t_len
 
             # Downsample
+            count_vector = _filter_pattern(transcript, count_vector, genome_dict, _worker_fpat, 0)
+
             if outlier_lower is not None and any(v > outlier_lower for v in count_vector):
                 count_vector = [min(int(v), int(outlier_lower)) for v in count_vector]
 
@@ -566,6 +557,8 @@ def _compute_aa_island_chunk(args):
                         else:
                             count_vector = [0] * t_len
 
+            count_vector = _filter_pattern(transcript, count_vector, genome_dict, _worker_fpat, 0)
+
             if outlier_lower is not None and any(v > outlier_lower for v in count_vector):
                 count_vector = [min(int(v), int(outlier_lower)) for v in count_vector]
 
@@ -673,6 +666,8 @@ def _compute_oof_codon_chunk(args):
                             count_vector = list(sub.get_counts(bam_array)) + [0]*diff
                         else:
                             count_vector = [0] * t_len
+
+            count_vector = _filter_pattern(transcript, count_vector, genome_dict, _worker_fpat, 0)
 
             if outlier_lower is not None and any(v > outlier_lower for v in count_vector):
                 count_vector = [min(int(v), int(outlier_lower)) for v in count_vector]
